@@ -1,0 +1,16 @@
+require "json"
+
+desc "Upload a signed Android bundle to the internal testing track"
+lane :android_beta do
+  app_id = JSON.parse(File.read(File.expand_path("../capacitor.config.json", __dir__))).fetch("appId")
+  upload_to_play_store(
+    package_name: app_id,
+    json_key: ENV.fetch("GOOGLE_PLAY_JSON_PATH"),
+    aab: "android/app/build/outputs/bundle/release/app-release.aab",
+    track: "internal",
+    release_status: "draft",
+    skip_upload_metadata: true,
+    skip_upload_images: true,
+    skip_upload_screenshots: true
+  )
+end

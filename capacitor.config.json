@@ -1,0 +1,9 @@
+{
+  "appId": "de.jankirschke.hobbytracker",
+  "appName": "Hobby Tracker",
+  "webDir": "dist",
+  "ios": {
+    "contentInset": "never",
+    "preferredContentMode": "mobile"
+  }
+}
