@@ -13,7 +13,11 @@ npm install
 npm run dev          # http://localhost:5173
 npm run build        # production build into dist/
 npm run test:privacy # checks the database privacy rules in a local test database
+npm run test:mobile  # checks native wrapper & release config
+npm run mobile:sync  # builds web assets and syncs android/ and ios/
 ```
+
+For Android/iOS builds, store signing, and App Store / Google Play review requirements, see [docs/mobile-release.md](docs/mobile-release.md).
 
 ## One-time setup
 

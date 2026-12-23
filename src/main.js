@@ -4,12 +4,16 @@ import { avatar } from './avatar.js';
 import { $, esc, sod, pStart, pShift, unit, per, mmss, when, wave, hash, ic, EMO, REACTIONS } from './util.js';
 import { compressImage, canRecord, startRecording } from './media.js';
 import { APP_NAME } from './config.js';
+import { Capacitor } from '@capacitor/core';
+import { Clipboard } from '@capacitor/clipboard';
+import { Share } from '@capacitor/share';
+import { inviteUrl, publicOrigin } from './invite.js';
 
 const S = {
   mode: 'loading', session: null, me: null, groups: [], group: null,
   users: {}, pending: [], wk: 0, sel: null, hobbies: [], checkins: [], prefs: null, mutes: [], urls: {}, urlsAt: 0,
   tab: 'today', prof: null, pick: null, open: new Set(), draft: null, nh: null, rec: null, last: null,
-  auth: { signup: true, err: '', info: '', busy: false },
+  auth: { signup: true, reset: false, err: '', info: '', busy: false },
   onb: { name: '', seed: 1, err: '', busy: false },
   busy: false, audio: null, loadedAt: 0,
 };
@@ -46,9 +50,12 @@ const tint = hue => `light-dark(hsl(${hue} 80% 93%),hsl(${hue} 22% 19%))`;
 async function boot() {
   const j = new URLSearchParams(location.search).get('join');
   if (j) { setPending(j.trim().toLowerCase()); history.replaceState(null, '', location.pathname); }
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+  if (!Capacitor.isNativePlatform() && 'serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
   try { S.session = await api.getSession(); } catch { S.session = null; }
-  api.onAuth(s => { const changed = (s?.user?.id || null) !== (S.session?.user?.id || null); S.session = s; if (changed) route(); });
+  api.onAuth((s, ev) => {
+    if (ev === 'PASSWORD_RECOVERY') { S.session = s; S.auth = { signup: false, reset: false, err: '', info: '', busy: false }; S.mode = 'recovery'; return render(); }
+    const changed = (s?.user?.id || null) !== (S.session?.user?.id || null); S.session = s; if (changed) route();
+  });
   route();
 }
 
@@ -93,6 +100,14 @@ async function refresh(quiet) {
 // ---------------------------------------------------------------- screens
 function authScreen() {
   const a = S.auth, inv = pendingCode();
+  if (a.reset) return `<div class="welcome"><div class="logo">${ic('today')}</div><h1>Reset password</h1>
+  <p class="mute">Enter your email and we’ll send you a link to pick a new password.</p>
+  <form class="form" id="authf" novalidate>
+    <label for="em">Email</label><input class="inp" id="em" type="email" autocomplete="email" inputmode="email" required>
+    ${a.err ? `<p class="err">${esc(a.err)}</p>` : ''}${a.info ? `<p class="ok">${esc(a.info)}</p>` : ''}
+    <button class="primary" type="submit" ${a.busy ? 'disabled' : ''}>${a.busy ? 'One moment…' : 'Send reset link'}</button>
+  </form>
+  <p class="tiny" style="text-align:center;margin-top:8px"><button class="link" data-act="authreset">Back to sign in</button></p></div>`;
   return `<div class="welcome"><div class="logo">${ic('today')}</div><h1>${esc(APP_NAME)}</h1>
   <p class="mute">Keep up your hobbies with your friends: check in, keep streaks, cheer each other on.</p>
   ${inv ? `<p class="ok">You’ve been invited to a group. ${a.signup ? 'Create an account' : 'Sign in'} to join.</p>` : ''}
@@ -103,7 +118,20 @@ function authScreen() {
     ${a.err ? `<p class="err">${esc(a.err)}</p>` : ''}${a.info ? `<p class="ok">${esc(a.info)}</p>` : ''}
     <button class="primary" type="submit" ${a.busy ? 'disabled' : ''}>${a.busy ? 'One moment…' : a.signup ? 'Create account' : 'Sign in'}</button>
   </form>
+  ${a.signup ? '' : '<p class="tiny" style="text-align:center;margin-top:6px"><button class="link" data-act="authreset">Forgot password?</button></p>'}
   <p class="tiny" style="text-align:center;margin-top:8px">${a.signup ? 'Already have an account?' : 'New here?'} <button class="link" data-act="authmode">${a.signup ? 'Sign in' : 'Create account'}</button></p></div>`;
+}
+
+function recoveryScreen() {
+  const a = S.auth;
+  return `<div class="welcome"><div class="logo">${ic('today')}</div><h1>New password</h1>
+  <p class="mute">Choose a new password for your account.</p>
+  <form class="form" id="recf" novalidate>
+    <label for="npw">New password</label><input class="inp" id="npw" type="password" autocomplete="new-password" minlength="8" required>
+    <p class="tiny">At least 8 characters.</p>
+    ${a.err ? `<p class="err">${esc(a.err)}</p>` : ''}
+    <button class="primary" type="submit" ${a.busy ? 'disabled' : ''}>${a.busy ? 'One moment…' : 'Save password'}</button>
+  </form></div>`;
 }
 
 function setupScreen() {
@@ -220,7 +248,7 @@ function profile(uid) {
   const others = Object.keys(S.users).filter(k => k !== me);
   return `${isMe ? '' : `<button class="back" data-act="back">${ic('back')} Back</button>`}
   <div class="prof">${av(uid, 96)}<h1>${esc(u.name)}</h1>${u.bio ? `<p class="mute">${esc(u.bio)}</p>` : ''}
-  ${isMe ? `<div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center"><button class="ghost" data-act="editprof">${ic('pen')} Edit profile</button><button class="ghost" data-act="nset">${ic('bell')} Notifications</button></div>` : ''}</div>
+  ${isMe ? `<div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center"><button class="ghost" data-act="editprof">${ic('pen')} Edit profile</button></div>` : ''}</div>
   <div class="stats"><div><b>${best}</b><span>best streak</span></div><div><b>${month}</b><span>check-ins this month</span></div><div><b>${hs.length}</b><span>${isMe ? 'hobbies' : 'hobbies you can see'}</span></div></div>
   ${shared.length ? `<h2>You do together</h2>${shared.map(h => row(h, uid)).join('')}` : ''}
   ${rest.length ? `<h2>${isMe ? 'Your hobbies' : 'Their hobbies'}</h2>${rest.map(h => row(h, uid)).join('')}${isMe ? '<p class="tiny" style="margin-top:8px">Tap a hobby to edit it.</p>' : ''}` : ''}
@@ -238,6 +266,7 @@ function render(keep) {
   const sc = $('#scr'), y = sc.scrollTop;
   $('#tabs').hidden = S.mode !== 'app';
   sc.innerHTML = S.mode === 'auth' ? authScreen()
+    : S.mode === 'recovery' ? recoveryScreen()
     : S.mode === 'setup' ? setupScreen()
     : S.mode === 'waiting' ? waitingScreen()
     : S.mode === 'loading' ? '<p class="mute" style="margin-top:40vh;text-align:center">Loading…</p>'
@@ -330,13 +359,13 @@ function profileSheet() {
 }
 
 function inviteSheet() {
-  const g = S.group, link = `${location.origin}/?join=${g.invite_code}`;
+  const g = S.group, link = inviteUrl(g.invite_code);
   openSheet(`<div class="sh-h"><h3>Invite to ${esc(g.name)}</h3></div>
   <p class="tiny" style="margin-top:6px">Send this link to a friend. ${isAdmin() ? 'They can join once you accept them (you’ll see the request on Today).' : `${esc(U(g.created_by).name)} accepts new members.`}</p>
   <div class="invite"><div class="code">${esc(g.invite_code)}</div><div class="url">${esc(link)}</div>
-  <div class="two"><button class="ghost wide" data-act="copylink">Copy link</button>${navigator.share ? '<button class="ghost wide" data-act="sharelink">Share…</button>' : ''}</div></div>
+  <div class="two"><button class="ghost wide" data-act="copylink">Copy link</button>${Capacitor.isNativePlatform() || navigator.share ? '<button class="ghost wide" data-act="sharelink">Share…</button>' : ''}</div></div>
   ${isAdmin() ? '<button class="ghost wide" data-act="resetlink" style="margin-top:10px">Reset link</button><p class="tiny" style="margin-top:6px;text-align:center">The old link and code stop working.</p>' : ''}
-  <p class="hint"><b>Tip for iPhone friends:</b> open the link in Safari, then Share → “Add to Home Screen” to get the app icon.</p>`);
+  ${Capacitor.isNativePlatform() ? '' : '<p class="hint"><b>Tip for iPhone friends:</b> open the link in Safari, then Share → “Add to Home Screen” to get the app icon.</p>'}`);
 }
 
 function nsSheet() {
@@ -376,10 +405,28 @@ function playVoice(c) {
 }
 
 document.addEventListener('submit', async e => {
+  if (e.target.id === 'recf') {
+    e.preventDefault();
+    const a = S.auth, pw = $('#npw').value;
+    if (pw.length < 8) { a.err = 'The password needs at least 8 characters.'; return render(); }
+    a.busy = true; a.err = ''; render();
+    try { await api.updatePassword(pw); a.busy = false; await route(); toast('Password updated', false); }
+    catch (err) { a.busy = false; a.err = err.message; render(); }
+    return;
+  }
   if (e.target.id !== 'authf') return;
   e.preventDefault();
-  const a = S.auth, email = $('#em').value.trim(), pw = $('#pw').value;
+  const a = S.auth, email = $('#em').value.trim();
   if (!email || !email.includes('@')) { a.err = 'Enter your email address.'; return render(); }
+  if (a.reset) {
+    a.busy = true; a.err = ''; a.info = ''; render();
+    try {
+      await api.resetPassword(email, `${publicOrigin()}/`);
+      a.busy = false; a.info = 'If an account exists for that email, a reset link is on its way.'; render();
+    } catch (err) { a.busy = false; a.err = err.message; render(); $('#em').value = email; }
+    return;
+  }
+  const pw = $('#pw').value;
   if (a.signup && pw.length < 8) { a.err = 'The password needs at least 8 characters.'; return render(); }
   if (!pw) { a.err = 'Enter your password.'; return render(); }
   a.busy = true; a.err = ''; a.info = ''; render();
@@ -394,7 +441,8 @@ document.addEventListener('click', async e => {
   const el = e.target.closest('[data-act]'); if (!el) return;
   const a = el.dataset.act, id = el.dataset.id, me = ME();
   switch (a) {
-    case 'authmode': S.auth.signup = !S.auth.signup; S.auth.err = ''; S.auth.info = ''; render(); break;
+    case 'authmode': S.auth.reset = false; S.auth.signup = !S.auth.signup; S.auth.err = ''; S.auth.info = ''; render(); break;
+    case 'authreset': S.auth.reset = !S.auth.reset; S.auth.signup = false; S.auth.err = ''; S.auth.info = ''; render(); break;
     case 'retry': route(); break;
     case 'signout': closeSheet(); await api.signOut(); S.session = null; S.prof = null; S.tab = 'today'; route(); break;
     case 'onbshuffle': S.onb.name = $('#onbname').value; S.onb.seed = Math.floor(Math.random() * 1e6); render(true); break;
@@ -489,8 +537,12 @@ document.addEventListener('click', async e => {
       break;
     }
     case 'invite': inviteSheet(); break;
-    case 'copylink': try { await navigator.clipboard.writeText(`${location.origin}/?join=${S.group.invite_code}`); el.textContent = 'Copied ✓'; } catch { el.textContent = 'Copy failed'; } break;
-    case 'sharelink': navigator.share?.({ title: APP_NAME, text: `Join ${S.group.name} on ${APP_NAME}`, url: `${location.origin}/?join=${S.group.invite_code}` }).catch(() => {}); break;
+    case 'copylink': try { await Clipboard.write({ string: inviteUrl(S.group.invite_code) }); el.textContent = 'Copied ✓'; } catch { el.textContent = 'Copy failed'; } break;
+    case 'sharelink': {
+      const data = { title: APP_NAME, text: `Join ${S.group.name} on ${APP_NAME}`, url: inviteUrl(S.group.invite_code) };
+      try { if (Capacitor.isNativePlatform()) await Share.share(data); else await navigator.share?.(data); } catch {}
+      break;
+    }
     case 'nset': nsSheet(); break;
     case 'ntg': { const k = el.dataset.k; S.prefs[k] = !S.prefs[k]; el.setAttribute('aria-checked', String(S.prefs[k])); guard(() => api.savePrefs(me, S.prefs)); break; }
     case 'nfr': S.prefs.friends = el.dataset.v; nsSheet(); guard(() => api.savePrefs(me, S.prefs)); break;

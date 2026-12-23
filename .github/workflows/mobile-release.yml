@@ -1,0 +1,210 @@
+name: Mobile beta release
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Target store
+        type: choice
+        options: [both, android, ios]
+        default: both
+      build_number:
+        description: Positive integer higher than ALL previous store uploads (also on retries)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-store-release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    env:
+      BUILD_NUMBER: ${{ inputs.build_number }}
+      VITE_PUBLIC_APP_URL: ${{ vars.VITE_PUBLIC_APP_URL }}
+      MOBILE_RELEASE_ENABLED: ${{ vars.MOBILE_RELEASE_ENABLED }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Check release configuration
+        run: node scripts/check-release.mjs
+      - run: npm run test:privacy
+      - run: npm run test:mobile
+      - run: npm audit --omit=dev --audit-level=high
+      - id: version
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+
+  android:
+    needs: check
+    if: inputs.platform == 'both' || inputs.platform == 'android'
+    environment: store-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      VITE_PUBLIC_APP_URL: ${{ vars.VITE_PUBLIC_APP_URL }}
+      APP_VERSION: ${{ needs.check.outputs.version }}
+      BUILD_NUMBER: ${{ inputs.build_number }}
+      ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/upload.jks
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      GOOGLE_PLAY_JSON_PATH: ${{ runner.temp }}/google-play.json
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: android-actions/setup-android@v3
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+      - run: bundle install
+      - run: npm ci
+      - run: npm run mobile:sync
+      - name: Restore upload key and Play credentials
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          GOOGLE_PLAY_JSON: ${{ secrets.GOOGLE_PLAY_JSON }}
+        run: |
+          set -euo pipefail
+          test -n "$KEYSTORE_BASE64" -a -n "$GOOGLE_PLAY_JSON" -a -n "$ANDROID_KEYSTORE_PASSWORD" -a -n "$ANDROID_KEY_ALIAS" -a -n "$ANDROID_KEY_PASSWORD"
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
+          printf '%s' "$GOOGLE_PLAY_JSON" > "$GOOGLE_PLAY_JSON_PATH"
+      - name: Build signed AAB
+        run: bash ./gradlew bundleRelease
+        working-directory: android
+      - run: bundle exec fastlane android_beta
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: android-${{ needs.check.outputs.version }}-${{ inputs.build_number }}
+          path: android/app/build/outputs/bundle/release/*.aab
+          if-no-files-found: error
+          retention-days: 7
+      - name: Remove credentials
+        if: always()
+        run: rm -f "$ANDROID_KEYSTORE_PATH" "$GOOGLE_PLAY_JSON_PATH"
+
+  ios:
+    needs: check
+    if: inputs.platform == 'both' || inputs.platform == 'ios'
+    environment: store-release
+    # shortcut: hosted arm64 capacity is exhausted; revisit when GitHub resolves it.
+    runs-on: macos-26-intel
+    timeout-minutes: 40
+    env:
+      VITE_PUBLIC_APP_URL: ${{ vars.VITE_PUBLIC_APP_URL }}
+      APP_VERSION: ${{ needs.check.outputs.version }}
+      BUILD_NUMBER: ${{ inputs.build_number }}
+      APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run mobile:sync
+      - name: Import distribution signing material
+        env:
+          CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          PROFILE: ${{ secrets.APPLE_PROVISIONING_PROFILE_BASE64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$APPLE_TEAM_ID" -a -n "$CERTIFICATE_PASSWORD"
+          APP_ID=$(node -p "require('./capacitor.config.json').appId")
+          node --input-type=module <<'JS'
+          import { writeFileSync } from 'node:fs';
+          for (const [name, file] of [['CERTIFICATE', 'hobby-cert.p12'], ['PROFILE', 'hobby.mobileprovision']]) {
+            if (!process.env[name]) throw new Error('Missing signing secret: ' + name);
+            writeFileSync(process.env.RUNNER_TEMP + '/' + file, Buffer.from(process.env[name], 'base64'), { mode: 0o600 });
+          }
+          JS
+          KEYCHAIN="$RUNNER_TEMP/hobby-signing.keychain-db"
+          PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$PASSWORD"
+          security create-keychain -p "$PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/hobby-cert.p12" -P "$CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -k "$PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN"
+          security cms -D -i "$RUNNER_TEMP/hobby.mobileprovision" > "$RUNNER_TEMP/profile.plist"
+          UUID=$(/usr/libexec/PlistBuddy -c 'Print UUID' "$RUNNER_TEMP/profile.plist")
+          PROFILE_APP_ID=$(/usr/libexec/PlistBuddy -c 'Print Entitlements:application-identifier' "$RUNNER_TEMP/profile.plist")
+          test "$PROFILE_APP_ID" = "$APPLE_TEAM_ID.$APP_ID"
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$RUNNER_TEMP/hobby.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/$UUID.mobileprovision"
+          { echo "PROFILE_UUID=$UUID"; echo "APP_ID=$APP_ID"; } >> "$GITHUB_ENV"
+      - name: Archive and export
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -project ios/App/App.xcodeproj -scheme App -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/HobbyTracker.xcarchive" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY='Apple Distribution' \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_UUID" MARKETING_VERSION="$APP_VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" archive
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>teamID</key><string>$APPLE_TEAM_ID</string>
+            <key>provisioningProfiles</key><dict><key>$APP_ID</key><string>$PROFILE_UUID</string></dict>
+          </dict></plist>
+          EOF
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/HobbyTracker.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/export"
+      - name: Upload to TestFlight (internal only)
+        env:
+          KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY_BASE64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'JS'
+          import { writeFileSync } from 'node:fs';
+          for (const name of ['KEY_ID', 'ISSUER_ID', 'KEY']) {
+            if (!process.env[name]) throw new Error('Missing App Store Connect secret: ' + name);
+          }
+          writeFileSync(
+            process.env.RUNNER_TEMP + '/appstore-key.json',
+            JSON.stringify({ key_id: process.env.KEY_ID, issuer_id: process.env.ISSUER_ID, key: Buffer.from(process.env.KEY, 'base64').toString('utf8') }),
+            { mode: 0o600 }
+          );
+          JS
+          fastlane run upload_to_testflight api_key_path:"$RUNNER_TEMP/appstore-key.json" ipa:"$RUNNER_TEMP/export/App.ipa" skip_waiting_for_build_processing:true distribute_external:false
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: ios-${{ needs.check.outputs.version }}-${{ inputs.build_number }}
+          path: ${{ runner.temp }}/export/*.ipa
+          if-no-files-found: error
+          retention-days: 7
+      - name: Remove signing material
+        if: always()
+        shell: bash
+        run: |
+          security delete-keychain "$RUNNER_TEMP/hobby-signing.keychain-db" || true
+          rm -f "$RUNNER_TEMP/hobby-cert.p12" "$RUNNER_TEMP/hobby.mobileprovision" "$RUNNER_TEMP/profile.plist" "$RUNNER_TEMP/appstore-key.json"
+          if [ -n "${PROFILE_UUID:-}" ]; then rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"; fi

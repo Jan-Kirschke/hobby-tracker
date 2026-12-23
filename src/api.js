@@ -7,9 +7,11 @@ const must = ({ data, error }) => { if (error) throw new Error(error.message); r
 
 // ---------- auth
 export const getSession = async () => (await sb.auth.getSession()).data.session;
-export const onAuth = fn => sb.auth.onAuthStateChange((_e, s) => fn(s));
+export const onAuth = fn => sb.auth.onAuthStateChange((e, s) => fn(s, e));
 export const signUp = (email, password) => sb.auth.signUp({ email, password }).then(must);
 export const signIn = (email, password) => sb.auth.signInWithPassword({ email, password }).then(must);
+export const resetPassword = (email, redirectTo) => sb.auth.resetPasswordForEmail(email, { redirectTo }).then(must);
+export const updatePassword = password => sb.auth.updateUser({ password }).then(must);
 export const signOut = () => sb.auth.signOut();
 
 // ---------- groups
